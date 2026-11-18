@@ -1,0 +1,300 @@
+"""Shape-based quality scoring for COCO worm segmentations.
+
+The final two entries of every feature vector are always ``has_hole`` and
+``rim_score``. ``score_wormiformity`` is intentionally a replaceable heuristic.
+"""
+from __future__ import annotations
+
+import json
+import os
+import pickle
+import tempfile
+from pathlib import Path
+from typing import Any, Iterable
+
+import matplotlib.pyplot as plt
+import numpy as np
+from scipy.ndimage import binary_fill_holes, distance_transform_edt
+from scipy.special import expit
+from shapely.geometry import MultiPoint
+from skimage.draw import polygon as rasterize_polygon
+from skimage.measure import perimeter as mask_perimeter
+from skimage.morphology import skeletonize
+
+try:
+    from measurements import rim_score
+except Exception:  # measurements currently has heavy optional/import-time dependencies
+    try:
+        from .measurements import rim_score
+    except Exception:  # pragma: no cover - standalone-module fallback
+        def rim_score(coords, shapes):
+            """Dependency-free equivalent of measurements.rim_score."""
+            def edgeness(points, size):
+                spread = points.max() - points.min()
+                if spread <= 0:
+                    return 0.0
+                rim_distance = min(points.min(), size - points.max()) + 1
+                if rim_distance <= 0:
+                    return 1.0
+                return float(np.median((points - points.min()) / spread / rim_distance))
+            return max(edgeness(coords[:, 0], shapes[0]),
+                       edgeness(coords[:, 1], shapes[1]))
+
+
+FEATURE_NAMES = (
+    "area_fraction", "perimeter_normalized", "elongation", "circularity",
+    "solidity", "skeleton_length_to_width", "width_cv",
+    "skeleton_endpoints", "skeleton_branchpoints", "turning_angle_std",
+    "sharp_turn_fraction", "perimeter_to_hull_perimeter", "has_hole",
+    "rim_score",
+)
+
+
+def _polygon_arrays(segmentation: Any) -> list[np.ndarray]:
+    """Convert COCO polygons (or N x 3 x/y/visibility input) to N x 2 arrays."""
+    if isinstance(segmentation, np.ndarray):
+        parts: Iterable[Any] = [segmentation]
+    elif isinstance(segmentation, list):
+        if not segmentation:
+            return []
+        parts = segmentation if isinstance(segmentation[0], (list, np.ndarray)) else [segmentation]
+    else:
+        return []
+    polygons = []
+    for part in parts:
+        values = np.asarray(part, dtype=float)
+        if values.ndim == 2 and values.shape[1] in (2, 3):
+            coords = values[:, :2]
+        elif values.ndim == 1 and values.size >= 6 and values.size % 2 == 0:
+            coords = values.reshape(-1, 2)
+        else:
+            continue
+        coords = coords[np.isfinite(coords).all(axis=1)]
+        if len(coords) >= 3:
+            polygons.append(coords)
+    return polygons
+
+
+def _segmentation_mask(segmentation: Any, image_size: tuple[int, int]) -> np.ndarray:
+    height, width = map(int, image_size)
+    if isinstance(segmentation, dict):
+        try:
+            from pycocotools import mask as coco_mask
+        except ImportError as exc:
+            raise ImportError("RLE segmentations require pycocotools") from exc
+        rle = segmentation
+        if isinstance(rle.get("counts"), list):
+            rle = coco_mask.frPyObjects(rle, height, width)
+        mask = coco_mask.decode(rle).astype(bool)
+        return np.any(mask, axis=2) if mask.ndim == 3 else mask
+    mask = np.zeros((height, width), dtype=bool)
+    for coords in _polygon_arrays(segmentation):
+        rr, cc = rasterize_polygon(coords[:, 1], coords[:, 0], shape=mask.shape)
+        mask[rr, cc] = True
+    return mask
+
+
+def _skeleton_degrees(skeleton: np.ndarray) -> tuple[int, int]:
+    padded = np.pad(skeleton.astype(np.uint8), 1)
+    neighbours = np.zeros_like(skeleton, dtype=np.uint8)
+    for dy in range(3):
+        for dx in range(3):
+            if (dy, dx) != (1, 1):
+                neighbours += padded[dy:dy + skeleton.shape[0], dx:dx + skeleton.shape[1]]
+    degrees = neighbours[skeleton]
+    return int(np.sum(degrees == 1)), int(np.sum(degrees >= 3))
+
+
+def _smoothness_features(polygons: list[np.ndarray]) -> tuple[float, float]:
+    angles = []
+    for coords in polygons:
+        previous = coords - np.roll(coords, 1, axis=0)
+        following = np.roll(coords, -1, axis=0) - coords
+        denominator = np.linalg.norm(previous, axis=1) * np.linalg.norm(following, axis=1)
+        valid = denominator > 0
+        cosine = np.sum(previous[valid] * following[valid], axis=1) / denominator[valid]
+        angles.extend(np.arccos(np.clip(cosine, -1.0, 1.0)))
+    if not angles:
+        return 0.0, 0.0
+    turns = np.abs(np.pi - np.asarray(angles))
+    return float(np.std(turns)), float(np.mean(turns > np.deg2rad(60)))
+
+
+def calculate_shape_vector(segmentation: Any, image_size: tuple[int, int]) -> np.ndarray:
+    """Calculate descriptors; ``image_size`` is ``(height, width)``.
+
+    The result order is :data:`FEATURE_NAMES`. The final entries are always
+    the binary hole indicator and rim score.
+    """
+    height, width = map(int, image_size)
+    polygons = _polygon_arrays(segmentation)
+    mask = _segmentation_mask(segmentation, (height, width))
+    if not mask.any():
+        raise ValueError("segmentation produces an empty mask")
+    ys, xs = np.where(mask)
+    area = float(mask.sum())
+    perimeter = float(mask_perimeter(mask))
+    points = np.column_stack((xs, ys))
+    hull = MultiPoint(points).convex_hull
+    centered = points - points.mean(axis=0)
+    eigenvalues = np.linalg.eigvalsh(np.cov(centered, rowvar=False)) if len(points) > 2 else np.zeros(2)
+    elongation = float(np.sqrt(max(eigenvalues[-1], 0) / max(eigenvalues[0], 1e-12)))
+    circularity = float(4 * np.pi * area / perimeter**2) if perimeter else 0.0
+    solidity = float(min(1.0, area / hull.area)) if hull.area else 0.0
+    distance = distance_transform_edt(mask)
+    skeleton = skeletonize(mask)
+    widths = 2 * distance[skeleton]
+    mean_width = float(widths.mean()) if widths.size else 0.0
+    width_cv = float(widths.std() / mean_width) if mean_width else 0.0
+    endpoints, branchpoints = _skeleton_degrees(skeleton)
+    angle_std, sharp_fraction = _smoothness_features(polygons)
+    has_hole = float(bool((binary_fill_holes(mask) & ~mask).any()))
+    all_coords = np.vstack(polygons) if polygons else points.astype(float)
+    # measurements.rim_score expects (width, height).
+    edge_score = float(rim_score(all_coords, (width, height)))
+    edge_score = edge_score if np.isfinite(edge_score) else 0.0
+    return np.asarray([
+        area / max(height * width, 1), perimeter / max(height + width, 1),
+        elongation, circularity, solidity,
+        float(skeleton.sum() / mean_width) if mean_width else 0.0, width_cv,
+        endpoints, branchpoints, angle_std, sharp_fraction,
+        perimeter / hull.length if hull.length else 0.0, has_hole, edge_score,
+    ], dtype=float)
+
+
+def score_wormiformity(feature_vector: np.ndarray) -> float:
+    """Return a temporary heuristic score in [0, 1]."""
+    f = np.nan_to_num(np.asarray(feature_vector, dtype=float), nan=0.0, posinf=10.0)
+    if f.size != len(FEATURE_NAMES):
+        raise ValueError(f"expected {len(FEATURE_NAMES)} features, got {f.size}")
+    reward = (1.8 * np.tanh(max(f[2] - 1.0, 0.0) / 3.0)
+              + 1.4 * np.tanh(f[5] / 12.0)
+              + np.exp(-0.8 * abs(f[7] - 2.0)))
+    penalty = (1.6 * min(f[6], 2.0) + 0.35 * f[8] + 0.7 * f[10]
+               + 0.25 * max(f[11] - 1.0, 0.0) + 2.0 * f[-2]
+               + 3.0 * max(f[-1], 0.0))
+    return float(np.clip(expit(reward - penalty - 0.8), 0.0, 1.0))
+
+
+def calculate_wormiformity(coco_path: os.PathLike | str, debug: bool = False):
+    """Score all annotations, update the COCO JSON in place, and return debug data."""
+    path = Path(coco_path)
+    with path.open(encoding="utf-8") as handle:
+        coco = json.load(handle)
+    images = {image["id"]: image for image in coco.get("images", [])}
+    ids, vectors, segmentations = [], [], []
+    for annotation in coco.get("annotations", []):
+        image = images.get(annotation.get("image_id"))
+        if image is None or "segmentation" not in annotation:
+            continue
+        vector = calculate_shape_vector(annotation["segmentation"], (image["height"], image["width"]))
+        annotation["wormiformity"] = score_wormiformity(vector)
+        annotation["has_hole"] = bool(vector[-2])
+        annotation["rim_score"] = float(vector[-1])
+        if debug:
+            ids.append(annotation["id"])
+            vectors.append(vector)
+            parts = _polygon_arrays(annotation["segmentation"])
+            segmentations.append(parts[0] if len(parts) == 1 else parts)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(coco, handle, indent=2)
+    if debug:
+        matrix = np.vstack(vectors) if vectors else np.empty((0, len(FEATURE_NAMES)))
+        return [np.asarray(ids), matrix, segmentations]
+    return None
+
+
+score_coco_segmentations = calculate_wormiformity
+
+
+def delete_low_wormiformity(coco_path: os.PathLike | str, cutoff: float) -> int:
+    """Delete annotations below the stored cutoff in place; return deletion count."""
+    if not 0 <= cutoff <= 1:
+        raise ValueError("cutoff must be between 0 and 1")
+    path = Path(coco_path)
+    with path.open(encoding="utf-8") as handle:
+        coco = json.load(handle)
+    before = len(coco.get("annotations", []))
+    coco["annotations"] = [ann for ann in coco.get("annotations", [])
+                           if float(ann.get("wormiformity", 0.0)) >= cutoff]
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(coco, handle, indent=2)
+    return before - len(coco["annotations"])
+
+
+def save_wormiformity_data(data: list, save_path: os.PathLike | str) -> None:
+    """Atomically save debug/training data, including ragged polygons."""
+    path = Path(save_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
+        pickle.dump(data, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        temporary = Path(handle.name)
+    os.replace(temporary, path)
+
+
+def read_wormiformity_data(path: os.PathLike | str) -> list:
+    """Public reader for saved wormiformity debug/training data."""
+    with Path(path).open("rb") as handle:
+        data = pickle.load(handle)
+    if not isinstance(data, list) or len(data) not in (3, 4):
+        raise ValueError("wormiformity data must be a list with 3 or 4 entries")
+    return data
+
+
+def annotate_wormiformity(data: list, save_path: os.PathLike | str) -> list:
+    """Label polygons interactively, resume at the first NaN, and crash-save."""
+    if not isinstance(data, list) or len(data) not in (3, 4):
+        raise ValueError("data must be [ids, features, segmentations, optional labels]")
+    count = len(data[0])
+    if len(data) == 3:
+        data.append(np.full(count, np.nan, dtype=float))
+    else:
+        data[3] = np.asarray(data[3], dtype=float)
+        if data[3].shape != (count,):
+            raise ValueError("label array length must match annotation ids")
+    save_wormiformity_data(data, save_path)
+    for index in np.flatnonzero(np.isnan(data[3])):
+        parts = data[2][index]
+        if isinstance(parts, np.ndarray):
+            parts = [parts]
+        figure, axis = plt.subplots()
+        for polygon in parts:
+            polygon = np.asarray(polygon)
+            axis.fill(polygon[:, 0], polygon[:, 1], alpha=0.5)
+            axis.plot(polygon[:, 0], polygon[:, 1], color="black", linewidth=1)
+        axis.set_aspect("equal")
+        axis.invert_yaxis()
+        axis.set_title(f"Annotation {data[0][index]} ({index + 1}/{count})")
+        plt.show(block=False)
+        while True:
+            answer = input("Label [0/1], or q to save and quit: ").strip().lower()
+            if answer in {"0", "1"}:
+                data[3][index] = float(answer)
+                save_wormiformity_data(data, save_path)
+                break
+            if answer in {"q", "quit", "exit"}:
+                plt.close(figure)
+                return data
+            print("Please enter 0, 1, or q.")
+        plt.close(figure)
+    return data
+
+
+save_data = save_wormiformity_data
+read_data = read_wormiformity_data
+
+__all__ = [
+    "FEATURE_NAMES", "calculate_shape_vector", "score_wormiformity",
+    "calculate_wormiformity", "score_coco_segmentations",
+    "delete_low_wormiformity", "annotate_wormiformity",
+    "save_wormiformity_data", "read_wormiformity_data", "save_data", "read_data",
+]
+
+
+
+''' original prompt: Oi chatty mate, I need a function that scores coco segmentations based on their shape. I want you to look and adapt wormiformity.py in the code folder to the following instructions:  The parent function should take the path to a cocofile and iterate over all contained segmentations. Each segmentation should be subjected to function calculate_shape_vector. This function takes the segmentation, the original image size as input and then calculates shape descriptors (choose descriptors that help to identify wormshaped objects, look at the metrics present in the file and adapt if necessary), metrics related to the smoothness of the polygon. The last two digits in the shape vector are 0 or 1 if the shape has a whole inside and the rim_score. (can be imported: from measurements import rim_score). 
+If the input argument debug = True then: 
+all the feature vectors are vertically concatenated and stored in a numpy array. The numpy array is then saved output variable data (list) at index 1. It also contains at index 0 a numpy array of the corresponding annotation indentifiers and at index 2 the segmentations (probably as list of numpy arrays. Convert the segmenetation annotations into n x 2 array, original annotations are x,y,visibility format). 
+in any case the feature vector is then handed over to the function score_wormiformity that scores the feature vector between 0 and 1 (return argument). Now make something up that returns a value between 0 and 1, a dummy function. Anything that you think could separate fragments of incomplete worms from full worms, given the metrics you chose before. I will later replace it by a classifier-based algorithm.  Save the return argument from the function as the property wormiformity in the annotation in the json file. Also save the the values of rim_score (last digit of feature vector) and hole true or false (last but one value in the feature vector), in the annotation (properties: rim_score and has_hole). 
+Also include a function that allows deleting annoations that are below a certain wormiformity score. The function takes the path to the cocofile and cut-off value as input and then iterates over all the instances and deletes any annotation below the wormiformity cut off. 
+Can u please also provide a function (annotate_wormiformity) that also lets me iterate over the debug output from before. It takes the list with the ids, feature vectors,  segmentations, and a save path for the output argument of this function as input. Then it plots the segmentation and asks the user to provide a numeric label (0 and 1) for each segmentation. This label is then stored in a numpy array which is then saved at the index 3 of the list.  This will allow me to train a classifier. Can u also include functions that save and read these lists. Can u also make it crash save: So when the input list has only 3 members, it assumes that no annotation has been performed it instantiates an array full of  nan values. if the input list has four members it starts at first nan to iterate. Can u make the read function accessible from outside the function please. The conda environment that can run the code is called worm_analytic_suite. You find an example json file in the subfolder examples (merged_sets.json). '''

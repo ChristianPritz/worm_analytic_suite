@@ -10,7 +10,8 @@ from coco_to_yolo import *
 from measurements import *
 from CZI_slicer import Slicer,DetectorIO
 from annotation_tool_v13 import AnnotationTool
-
+from wormiformity import *
+from json_proofreading import *
 
 # =============================================================================
 # # settings can also be read using settings = json.loads(Path(args.settings).read_text(encoding="utf-8"))
@@ -69,3 +70,23 @@ COCO_points = '/media/my_device/worm analytic suite/prediction labels/annotation
 class_csv = '/home/wormulon/models/worm_analytic_suite/class_colors.csv'
 
 tool = AnnotationTool(image_path,COCO_points,json_path,class_csv)
+
+# =============================================================================
+# Assining wormiformity coefficients...........................................
+# =============================================================================
+
+json_path =  "/home/wormulon/Downloads/temp/OSM6_NG_R2_T1_070526_rep2.json"
+a = calculate_wormiformity(json_path,debug=True)
+
+#input can be a or a_annotated when loaded
+a_annotated = annotate_wormiformity(a_annotated,save_path='/home/wormulon/Downloads/temp/OSM6_NG_R2_T1_070526_rep2.npy')
+a_annotated = read_wormiformity_data('/home/wormulon/Downloads/temp/OSM6_NG_R2_T1_070526_rep2.npy')
+
+
+# =============================================================================
+# proofreading the overlap between instances
+# =============================================================================
+
+settings = {"min_overlap":0.95,"keep_rule":"area" }
+proofread_annotations(json_path,settings)
+
