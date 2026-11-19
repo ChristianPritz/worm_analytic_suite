@@ -14,6 +14,7 @@ from typing import Any, Iterable
 
 import matplotlib.pyplot as plt
 import numpy as np
+from PIL import Image
 from scipy.ndimage import binary_fill_holes, distance_transform_edt
 from scipy.special import expit
 from shapely.geometry import MultiPoint
@@ -92,6 +93,43 @@ def _segmentation_mask(segmentation: Any, image_size: tuple[int, int]) -> np.nda
         rr, cc = rasterize_polygon(coords[:, 1], coords[:, 0], shape=mask.shape)
         mask[rr, cc] = True
     return mask
+
+
+def _crop_bounds(annotation: dict, image_size: tuple[int, int], margin: int = 10) -> tuple[int, int, int, int]:
+    """Return a clipped ``(left, top, right, bottom)`` annotation crop."""
+    height, width = map(int, image_size)
+    polygons = _polygon_arrays(annotation.get("segmentation"))
+    if polygons:
+        coordinates = np.vstack(polygons)
+        x_min, y_min = coordinates.min(axis=0)
+        x_max, y_max = coordinates.max(axis=0)
+    else:
+        bbox = annotation.get("bbox")
+        if bbox is not None and len(bbox) >= 4:
+            x, y, box_width, box_height = map(float, bbox[:4])
+            x_min, y_min, x_max, y_max = x, y, x + box_width, y + box_height
+        else:
+            mask = _segmentation_mask(annotation.get("segmentation"), image_size)
+            ys, xs = np.where(mask)
+            if not len(xs):
+                raise ValueError("cannot determine bounds of empty segmentation")
+            x_min, x_max = float(xs.min()), float(xs.max() + 1)
+            y_min, y_max = float(ys.min()), float(ys.max() + 1)
+    left = max(0, int(np.floor(x_min)) - margin)
+    top = max(0, int(np.floor(y_min)) - margin)
+    right = min(width, int(np.ceil(x_max)) + margin)
+    bottom = min(height, int(np.ceil(y_max)) + margin)
+    if right <= left or bottom <= top:
+        raise ValueError("annotation has an empty bounding box")
+    return left, top, right, bottom
+
+
+def _read_grayscale_image(path: Path) -> np.ndarray:
+    """Read an image as a two-dimensional 8-bit grayscale array."""
+    if not path.is_file():
+        raise FileNotFoundError(f"COCO image not found: {path}")
+    with Image.open(path) as image:
+        return np.asarray(image.convert("L"), dtype=np.uint8)
 
 
 def _skeleton_degrees(skeleton: np.ndarray) -> tuple[int, int]:
@@ -176,13 +214,24 @@ def score_wormiformity(feature_vector: np.ndarray) -> float:
     return float(np.clip(expit(reward - penalty - 0.8), 0.0, 1.0))
 
 
-def calculate_wormiformity(coco_path: os.PathLike | str, debug: bool = False):
-    """Score all annotations, update the COCO JSON in place, and return debug data."""
+def calculate_wormiformity(
+    coco_path: os.PathLike | str,
+    debug: bool = False,
+    image_path: os.PathLike | str | None = None,
+):
+    """Score annotations and optionally return IDs, features, polygons, and crops.
+
+    ``image_path`` is the directory containing the files named by the COCO
+    ``images`` records. When it is omitted, zero-size uint8 arrays are used as
+    placeholders so that index 3 is always a list of NumPy arrays.
+    """
     path = Path(coco_path)
     with path.open(encoding="utf-8") as handle:
         coco = json.load(handle)
     images = {image["id"]: image for image in coco.get("images", [])}
-    ids, vectors, segmentations = [], [], []
+    ids, vectors, segmentations, crops = [], [], [], []
+    image_directory = Path(image_path) if image_path is not None else None
+    loaded_images: dict[Any, np.ndarray] = {}
     for annotation in coco.get("annotations", []):
         image = images.get(annotation.get("image_id"))
         if image is None or "segmentation" not in annotation:
@@ -196,11 +245,23 @@ def calculate_wormiformity(coco_path: os.PathLike | str, debug: bool = False):
             vectors.append(vector)
             parts = _polygon_arrays(annotation["segmentation"])
             segmentations.append(parts[0] if len(parts) == 1 else parts)
+            if image_directory is None:
+                crops.append(np.empty((0, 0), dtype=np.uint8))
+            else:
+                image_id = annotation.get("image_id")
+                if image_id not in loaded_images:
+                    loaded_images[image_id] = _read_grayscale_image(
+                        image_directory / image["file_name"]
+                    )
+                grayscale = loaded_images[image_id]
+                bounds = _crop_bounds(annotation, grayscale.shape)
+                left, top, right, bottom = bounds
+                crops.append(grayscale[top:bottom, left:right].copy())
     with path.open("w", encoding="utf-8") as handle:
         json.dump(coco, handle, indent=2)
     if debug:
         matrix = np.vstack(vectors) if vectors else np.empty((0, len(FEATURE_NAMES)))
-        return [np.asarray(ids), matrix, segmentations]
+        return [np.asarray(ids), matrix, segmentations, crops]
     return None
 
 
@@ -232,50 +293,124 @@ def save_wormiformity_data(data: list, save_path: os.PathLike | str) -> None:
     os.replace(temporary, path)
 
 
+def _looks_like_label_vector(value: Any, count: int) -> bool:
+    """Distinguish legacy labels from the new (potentially ragged) crop list."""
+    if not isinstance(value, (list, tuple, np.ndarray)) or len(value) != count:
+        return False
+    return all(item is None or np.isscalar(item) for item in value)
+
+
 def read_wormiformity_data(path: os.PathLike | str) -> list:
-    """Public reader for saved wormiformity debug/training data."""
+    """Read data and migrate the former 3/4-item format when necessary."""
     with Path(path).open("rb") as handle:
         data = pickle.load(handle)
-    if not isinstance(data, list) or len(data) not in (3, 4):
-        raise ValueError("wormiformity data must be a list with 3 or 4 entries")
+    if not isinstance(data, list) or len(data) not in (3, 4, 5):
+        raise ValueError("wormiformity data must be a list with 3, 4, or 5 entries")
+    count = len(data[0])
+    if len(data) == 3:
+        data.append([np.empty((0, 0), dtype=np.uint8) for _ in range(count)])
+    elif len(data) == 4:
+        # Old annotated files stored their one-dimensional label vector here.
+        if _looks_like_label_vector(data[3], count):
+            data.insert(3, [np.empty((0, 0), dtype=np.uint8) for _ in range(count)])
     return data
 
 
-def annotate_wormiformity(data: list, save_path: os.PathLike | str) -> list:
-    """Label polygons interactively, resume at the first NaN, and crash-save."""
-    if not isinstance(data, list) or len(data) not in (3, 4):
-        raise ValueError("data must be [ids, features, segmentations, optional labels]")
+def annotate_wormiformity(
+    data: list,
+    save_path: os.PathLike | str,
+    numeric_labels: np.ndarray | None = None,
+) -> list:
+    """Interactively label polygons and crash-save after every answer.
+
+    ``numeric_labels`` contains the allowed label values. Pressing ``b`` while
+    annotating moves back one instance so that its label can be corrected.
+    Existing callers default to the original binary labels, 0 and 1.
+    """
+    if numeric_labels is None:
+        numeric_labels = np.asarray([0, 1])
+    if not isinstance(numeric_labels, np.ndarray):
+        raise TypeError("numeric_labels must be a numpy array")
+    if numeric_labels.ndim != 1 or numeric_labels.size == 0:
+        raise ValueError("numeric_labels must be a non-empty one-dimensional array")
+    if not np.issubdtype(numeric_labels.dtype, np.number):
+        raise TypeError("numeric_labels must contain numeric values")
+    allowed_labels = np.asarray(numeric_labels, dtype=float)
+    if not np.isfinite(allowed_labels).all():
+        raise ValueError("numeric_labels must contain only finite values")
+    if np.unique(allowed_labels).size != allowed_labels.size:
+        raise ValueError("numeric_labels must not contain duplicate values")
+    if not isinstance(data, list) or len(data) not in (3, 4, 5):
+        raise ValueError("data must contain ids, features, segmentations, crops, and optional labels")
     count = len(data[0])
     if len(data) == 3:
-        data.append(np.full(count, np.nan, dtype=float))
-    else:
-        data[3] = np.asarray(data[3], dtype=float)
-        if data[3].shape != (count,):
+        data.append([np.empty((0, 0), dtype=np.uint8) for _ in range(count)])
+    if len(data) == 4:
+        # Accept old in-memory annotated data as well as new unlabelled data.
+        if _looks_like_label_vector(data[3], count):
+            data.insert(3, [np.empty((0, 0), dtype=np.uint8) for _ in range(count)])
+        else:
+            data.append(np.full(count, np.nan, dtype=float))
+    if len(data) == 5:
+        data[4] = np.asarray(data[4], dtype=float)
+        if data[4].shape != (count,):
             raise ValueError("label array length must match annotation ids")
     save_wormiformity_data(data, save_path)
-    for index in np.flatnonzero(np.isnan(data[3])):
+    missing = np.flatnonzero(np.isnan(data[4]))
+    if missing.size == 0:
+        return data
+    index = int(missing[0])
+    label_prompt = "/".join(str(value) for value in numeric_labels.tolist())
+    while index < count:
         parts = data[2][index]
         if isinstance(parts, np.ndarray):
             parts = [parts]
         figure, axis = plt.subplots()
+        crop = data[3][index]
+        polygons = [np.asarray(polygon, dtype=float) for polygon in parts]
+        all_coordinates = np.vstack(polygons)
+        left = max(0, int(np.floor(all_coordinates[:, 0].min())) - 10)
+        top = max(0, int(np.floor(all_coordinates[:, 1].min())) - 10)
+        has_crop = crop is not None and np.asarray(crop).size > 0
+        if has_crop:
+            axis.imshow(np.asarray(crop), cmap="gray", vmin=0, vmax=255)
         for polygon in parts:
-            polygon = np.asarray(polygon)
-            axis.fill(polygon[:, 0], polygon[:, 1], alpha=0.5)
-            axis.plot(polygon[:, 0], polygon[:, 1], color="black", linewidth=1)
+            polygon = np.asarray(polygon, dtype=float)
+            if has_crop:
+                polygon = polygon - np.asarray([left, top])
+            axis.fill(polygon[:, 0], polygon[:, 1], alpha=0.35)
+            axis.plot(polygon[:, 0], polygon[:, 1], color="red", linewidth=1)
         axis.set_aspect("equal")
-        axis.invert_yaxis()
+        if not has_crop:
+            axis.invert_yaxis()
         axis.set_title(f"Annotation {data[0][index]} ({index + 1}/{count})")
         plt.show(block=False)
         while True:
-            answer = input("Label [0/1], or q to save and quit: ").strip().lower()
-            if answer in {"0", "1"}:
-                data[3][index] = float(answer)
+            answer = input(
+                f"Label [{label_prompt}], b for back, or q to save and quit: "
+            ).strip().lower()
+            if answer == "b":
+                if index == 0:
+                    print("Already at the first annotation.")
+                else:
+                    plt.close(figure)
+                    index -= 1
+                    break
+                continue
+            try:
+                label = float(answer)
+            except ValueError:
+                label = np.nan
+            if np.any(allowed_labels == label):
+                data[4][index] = label
                 save_wormiformity_data(data, save_path)
+                remaining = np.flatnonzero(np.isnan(data[4][index + 1:]))
+                index = count if remaining.size == 0 else index + 1 + int(remaining[0])
                 break
             if answer in {"q", "quit", "exit"}:
                 plt.close(figure)
                 return data
-            print("Please enter 0, 1, or q.")
+            print(f"Please enter one of [{label_prompt}], b, or q.")
         plt.close(figure)
     return data
 
