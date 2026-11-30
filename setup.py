@@ -1,5 +1,5 @@
 from pathlib import Path
-from setuptools import setup, find_packages
+from setuptools import setup
 
 HERE = Path(__file__).parent
 
@@ -21,9 +21,10 @@ setup(
     long_description=(HERE / "README.md").read_text(encoding="utf-8") if (HERE / "README.md").exists() else "",
     long_description_content_type="text/markdown",
     author="Christian Pritz",
-    packages=find_packages(where="code"),   # 👈 search inside the 'code' folder
-    package_dir={"": "code"},               # 👈 tell setuptools that packages live in 'code'
-    include_package_data=True,
+    # The workflow imports these files directly (e.g. `from CZI_slicer import Slicer`).
+    # They are top-level modules, not packages nested inside code/.
+    py_modules=sorted(path.stem for path in (HERE / "code").glob("*.py") if path.stem != "__init__"),
+    package_dir={"": "code"},
     install_requires=parse_requirements(),
     extras_require={
         "dev": ["pytest>=7.0", "pytest-cov", "flake8", "black", "ruff"],

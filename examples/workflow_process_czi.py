@@ -296,7 +296,7 @@ settings = {"orig_tile_size" : [5200,5200], #x and y
             "output_directory": "/home/wormulon/Downloads/temp",
             "exported_channels": [], # default is empty list means brightfield only, but could be something like  [0,1] for channels 0 and 1 for fluorescence channels.  
             "class_definition": "/home/wormulon/models/worm_analytic_suite/class_colors.csv",
-            "keypoint_model" : "/home/wormulon/models/worm_analytic_suite/code/runs/pose/runs/worm_pose/yolo8m_1280-3/weights/best.pt",
+            "keypoint_model" : "/home/wormulon/models/worm_analytic_suite_lite/code/runs/pose/runs/worm_pose/yolo8m_1280-3/weights/best.pt",
             "segmentation_model": "/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_III.pt",
             "confidence":0.1,
             "device":"cpu",

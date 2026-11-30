@@ -1,0 +1,7 @@
+{
+  "output_directory": "output",
+  "class_definition": "class_colors.csv",
+  "segmentation_model": "/full/path/to/segmentation_model.pt",
+  "keypoint_model": "/full/path/to/keypoint_model.pt",
+  "device": "cpu"
+}
