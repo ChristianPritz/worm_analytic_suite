@@ -1413,74 +1413,82 @@ def process_split(
     )
 
 
+
 def convert_coco_to_yolo_pose(
     images_dir,
     train_json,
     val_json,
     output_dir,
-    collapse_classes=True,
+    collapse_classes=False,
+    class_mapping=None,
     skip_unannotated=False,
 ):
     """
     Convert COCO keypoint annotations to Ultralytics YOLO pose format.
 
+    Class modes
+    -----------
+    1. collapse_classes=True:
+       All COCO categories become one YOLO class.
+
+    2. class_mapping=None and collapse_classes=False:
+       One-to-one mapping. Every COCO category becomes a YOLO class.
+
+    3. class_mapping=dict:
+       Custom mapping. Multiple COCO categories can be grouped
+       into a single YOLO class.
+
+       Example:
+           class_mapping = {
+               "L1": "small_worm",
+               "L2": "small_worm",
+               "L3": "large_worm",
+               "L4": "large_worm",
+               "Adult": "adult",
+           }
+
+       COCO category names are mapped to YOLO class names.
+
     Parameters
     ----------
     images_dir : str or Path
-        Directory containing the original images.
+        Directory containing original images.
 
     train_json : str or Path
-        COCO annotation JSON for the training set.
+        COCO training annotations.
 
     val_json : str or Path
-        COCO annotation JSON for the validation set.
+        COCO validation annotations.
 
     output_dir : str or Path
-        Output directory for the YOLO dataset.
+        Output YOLO dataset directory.
 
-    collapse_classes : bool, default=True
-        If True, all COCO categories are mapped to YOLO class 0
-        ("worm").
+    collapse_classes : bool, default=False
+        If True, all categories are mapped to class 0 ("worm").
 
-        If False, COCO categories are preserved as separate YOLO
-        classes.
+    class_mapping : dict, optional
+        Dictionary mapping COCO category names to YOLO class names.
+        If supplied, it takes precedence over one-to-one mapping.
+        Every COCO category must be included.
 
     skip_unannotated : bool, default=False
-        Controls whether images without usable keypoint annotations
-        are excluded.
-
-        If True:
-
-            An image is copied ONLY if it contains at least one
-            valid YOLO pose annotation.
-
-            Images containing only:
-                - bounding boxes
-                - segmentations
-                - other COCO annotations
-
-            are excluded.
-
-            Images where keypoints is None or [] are excluded.
-
-            Images where all keypoint annotations fail conversion
-            are also excluded.
-
-        If False:
-
-            Existing behavior is preserved. Images are copied
-            regardless of whether they contain keypoint
-            annotations.
+        If True, images without valid pose annotations are excluded.
 
     Notes
     -----
     The original COCO JSON files are never modified.
     """
 
+    from pathlib import Path
+
     images_dir = Path(images_dir)
     train_json = Path(train_json)
     val_json = Path(val_json)
     output_dir = Path(output_dir)
+
+    # ------------------------------------------------------------
+    # Validate paths
+    # ------------------------------------------------------------
 
     if not images_dir.exists():
         raise FileNotFoundError(images_dir)
@@ -1491,88 +1499,168 @@ def convert_coco_to_yolo_pose(
     if not val_json.exists():
         raise FileNotFoundError(val_json)
 
-    output_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------
-    # Load both files once so category mapping is identical.
+    # Load COCO files
     # ------------------------------------------------------------
 
     train_coco = load_coco(train_json)
     val_coco = load_coco(val_json)
 
-    category_mapping, categories = build_category_mapping(
-        train_coco,
-        val_coco,
-        collapse_classes=collapse_classes,
+    # ------------------------------------------------------------
+    # Collect categories from both splits
+    # ------------------------------------------------------------
+
+    categories_by_id = {}
+
+    for coco in (train_coco, val_coco):
+        for category in coco["categories"]:
+
+            category_id = category["id"]
+
+            if category_id in categories_by_id:
+                previous = categories_by_id[category_id]
+
+                if previous["name"] != category["name"]:
+                    raise ValueError(
+                        f"Category ID {category_id} has "
+                        "different names between JSON files."
+                    )
+            else:
+                categories_by_id[category_id] = category
+
+    categories = sorted(
+        categories_by_id.values(),
+        key=lambda c: c["id"],
     )
+
+    coco_names = {
+        category["name"]
+        for category in categories
+    }
+
+    # ------------------------------------------------------------
+    # Build COCO → YOLO mapping
+    # ------------------------------------------------------------
+
+    if collapse_classes:
+
+        if class_mapping is not None:
+            raise ValueError(
+                "Use either collapse_classes=True or "
+                "class_mapping, not both."
+            )
+
+        yolo_names = ["worm"]
+
+        category_mapping = {
+            category["id"]: 0
+            for category in categories
+        }
+
+    elif class_mapping is not None:
+
+        # Validate dictionary keys
+        missing = coco_names - set(class_mapping.keys())
+        extra = set(class_mapping.keys()) - coco_names
+
+        if missing:
+            raise ValueError(
+                "Missing COCO categories in class_mapping: "
+                f"{sorted(missing)}"
+            )
+
+        if extra:
+            raise ValueError(
+                "Unknown category names in class_mapping: "
+                f"{sorted(extra)}"
+            )
+
+        # Preserve the order in which YOLO classes first appear
+        yolo_names = list(dict.fromkeys(
+            class_mapping[c["name"]]
+            for c in categories
+        ))
+
+        yolo_name_to_id = {
+            name: index
+            for index, name in enumerate(yolo_names)
+        }
+
+        category_mapping = {
+            category["id"]: yolo_name_to_id[
+                class_mapping[category["name"]]
+            ]
+            for category in categories
+        }
+
+    else:
+
+        # One-to-one mapping
+        yolo_names = [
+            category["name"]
+            for category in categories
+        ]
+
+        category_mapping = {
+            category["id"]: index
+            for index, category in enumerate(categories)
+        }
+
+    # ------------------------------------------------------------
+    # Create YOLO category list for dataset YAML
+    # ------------------------------------------------------------
+
+    yolo_categories = [
+        {
+            "id": index,
+            "name": name,
+        }
+        for index, name in enumerate(yolo_names)
+    ]
+
+    # ------------------------------------------------------------
+    # Print mapping information
+    # ------------------------------------------------------------
 
     print("COCO → YOLO Pose conversion")
     print("=" * 60)
 
     if collapse_classes:
-
         print("\nClass mode: COLLAPSED")
-        print(
-            "  All COCO categories → YOLO class 0: worm"
-        )
+
+    elif class_mapping is not None:
+        print("\nClass mode: CUSTOM MAPPING")
 
     else:
+        print("\nClass mode: ONE-TO-ONE")
 
-        print("\nClass mode: PRESERVED")
+    print(f"\nCOCO classes: {len(categories)}")
+    print(f"YOLO classes: {len(yolo_names)}")
+
+    print("\nCategory mapping:")
+
+    for category in categories:
+
+        category_id = category["id"]
+        yolo_id = category_mapping[category_id]
+
+        print(
+            f"  COCO {category_id}: "
+            f"{category['name']} → "
+            f"YOLO {yolo_id}: "
+            f"{yolo_names[yolo_id]}"
+        )
+
+    print("\nKeypoints:")
+    print("  0: head")
+    print("  1: tail")
 
     print(
         "\nKeypoint filtering: "
         f"{skip_unannotated}"
     )
-
-    if skip_unannotated:
-
-        print(
-            "  Images without valid keypoint annotations "
-            "will NOT be included."
-        )
-
-    else:
-
-        print(
-            "  Images without keypoints will be included."
-        )
-
-    print("\nCategories:")
-
-    if collapse_classes:
-
-        print(
-            "  All COCO categories → YOLO 0: worm"
-        )
-
-        print(
-            f"  Original COCO categories collapsed: "
-            f"{len(category_mapping)}"
-        )
-
-    else:
-
-        for category_id, yolo_id in category_mapping.items():
-
-            category = next(
-                c
-                for c in categories
-                if c["id"] == category_id
-            )
-
-            print(
-                f"  COCO {category_id} → "
-                f"YOLO {yolo_id}: "
-                f"{category['name']}"
-            )
-
-    print("\nKeypoints:")
-    print("  0: head")
-    print("  1: tail")
 
     # ------------------------------------------------------------
     # Create output directories
@@ -1581,7 +1669,7 @@ def convert_coco_to_yolo_pose(
     make_output_dirs(output_dir)
 
     # ------------------------------------------------------------
-    # Train
+    # Process training split
     # ------------------------------------------------------------
 
     process_split(
@@ -1594,7 +1682,7 @@ def convert_coco_to_yolo_pose(
     )
 
     # ------------------------------------------------------------
-    # Validation
+    # Process validation split
     # ------------------------------------------------------------
 
     process_split(
@@ -1607,18 +1695,16 @@ def convert_coco_to_yolo_pose(
     )
 
     # ------------------------------------------------------------
-    # Dataset YAML
+    # Write dataset YAML
     # ------------------------------------------------------------
 
     write_dataset_yaml(
         output_dir,
-        categories,
+        yolo_categories,
     )
 
     print("\n" + "=" * 60)
     print("Conversion complete.")
     print(f"Dataset: {output_dir}")
-    print(
-        f"YAML:    "
-        f"{output_dir / 'dataset.yaml'}"
-    )
+    print(f"YAML:    {output_dir / 'dataset.yaml'}")
+

@@ -31,7 +31,7 @@ class GlobalInstance:
 
 DEFAULT_SETTINGS = {
     "min_overlap": 0.95,
-    "keep_rule": "wormiformity",
+    "keep_rule": "worm_probability",
     "candidate_margin": 0.0,
     "max_center_distance": None,
     "same_category_only": True,
@@ -43,8 +43,8 @@ def _validate_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
     result = {**DEFAULT_SETTINGS, **dict(settings)}
     if not 0.0 <= float(result["min_overlap"]) <= 1.0:
         raise ValueError("settings['min_overlap'] must be between 0 and 1")
-    if result["keep_rule"] not in {"wormiformity", "area"}:
-        raise ValueError("settings['keep_rule'] must be 'wormiformity' or 'area'")
+    if result["keep_rule"] not in {"worm_probability", "area"}:
+        raise ValueError("settings['keep_rule'] must be 'worm_probability' or 'area'")
     if float(result["candidate_margin"]) < 0:
         raise ValueError("settings['candidate_margin'] must be non-negative")
     maximum = result["max_center_distance"]
@@ -240,8 +240,8 @@ def _keep_index(group: Sequence[int], instances: Sequence[GlobalInstance], rule:
     def rank(index: int) -> tuple[float, float, int]:
         instance = instances[index]
         annotation = instance.annotation
-        primary = (float(annotation.get("wormiformity", float("-inf")))
-                   if rule == "wormiformity" else float(instance.geometry.area))
+        primary = (float(annotation.get("worm_probability", float("-inf")))
+                   if rule == "worm_probability" else float(instance.geometry.area))
         # Deterministic ties: fuller global area, then lower annotation id.
         return primary, float(instance.geometry.area), -int(annotation.get("id", index))
     return max(group, key=rank)
@@ -274,6 +274,10 @@ def proofread_annotations(coco_path: os.PathLike | str, settings: Mapping[str, A
     duplicate_groups, comparisons = _duplicate_components(
         instances, candidate_groups, float(normalized["min_overlap"])
     )
+    candidate_group_ids = [[instances[index].annotation["id"] for index in group]
+                           for group in candidate_groups]
+    duplicate_group_ids = [[instances[index].annotation["id"] for index in group]
+                           for group in duplicate_groups]
     removed_ids, kept_ids = set(), []
     for group in duplicate_groups:
         keep = _keep_index(group, instances, normalized["keep_rule"])
@@ -283,6 +287,10 @@ def proofread_annotations(coco_path: os.PathLike | str, settings: Mapping[str, A
         annotation for annotation in coco.get("annotations", [])
         if annotation.get("id") not in removed_ids
     ]
+    annotation_id_map = {}
+    for new_id, annotation in enumerate(coco["annotations"], start=1):
+        annotation_id_map[annotation["id"]] = new_id
+        annotation["id"] = new_id
     destination = Path(normalized.get("output_path") or source)
     _atomic_json_dump(coco, destination)
     return {
@@ -291,15 +299,10 @@ def proofread_annotations(coco_path: os.PathLike | str, settings: Mapping[str, A
         "annotations_after": len(coco.get("annotations", [])),
         "removed_annotation_ids": sorted(removed_ids),
         "kept_annotation_ids": kept_ids,
+        "annotation_id_map": annotation_id_map,
         "skipped_annotation_ids": skipped,
-        "candidate_groups": [
-            [instances[index].annotation["id"] for index in group]
-            for group in candidate_groups
-        ],
-        "duplicate_groups": [
-            [instances[index].annotation["id"] for index in group]
-            for group in duplicate_groups
-        ],
+        "candidate_groups": candidate_group_ids,
+        "duplicate_groups": duplicate_group_ids,
         "precise_overlap_comparisons": comparisons,
         "distance_matrix_shape": distance_matrix.shape,
     }

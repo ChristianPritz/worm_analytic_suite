@@ -1,0 +1,123 @@
+{
+  "data_path": "/home/wormulon/models/worm_analytic_suite/code/artifact_classification/OSM6_NG_R2_T1_070526_rep2.npy",
+  "model_path": "/home/wormulon/models/worm_analytic_suite/code/artifact_classification/artifact_classifier.joblib",
+  "seed": 42,
+  "split_counts": {
+    "train": {
+      "0": 181,
+      "1": 148,
+      "2": 54,
+      "3": 16
+    },
+    "validation": {
+      "0": 60,
+      "1": 49,
+      "2": 18,
+      "3": 6
+    },
+    "test": {
+      "0": 60,
+      "1": 49,
+      "2": 18,
+      "3": 6
+    }
+  },
+  "selected_model": "logistic_regression",
+  "validation_candidates": {
+    "random_forest": {
+      "accuracy": 0.9097744360902256,
+      "macro_f1": 0.7547887410692289,
+      "weighted_f1": 0.899618780876804
+    },
+    "extra_trees": {
+      "accuracy": 0.9022556390977443,
+      "macro_f1": 0.7422222222222222,
+      "weighted_f1": 0.896390977443609
+    },
+    "hist_gradient_boosting": {
+      "accuracy": 0.924812030075188,
+      "macro_f1": 0.7787226890756302,
+      "weighted_f1": 0.9125974600366462
+    },
+    "rbf_svm": {
+      "accuracy": 0.9022556390977443,
+      "macro_f1": 0.7844805194805194,
+      "weighted_f1": 0.8998418123230153
+    },
+    "logistic_regression": {
+      "accuracy": 0.924812030075188,
+      "macro_f1": 0.8434400566753507,
+      "weighted_f1": 0.922825368645802
+    }
+  },
+  "test": {
+    "accuracy": 0.8270676691729323,
+    "macro_f1": 0.731033377649919,
+    "weighted_f1": 0.8396838618445267,
+    "per_class": {
+      "0": {
+        "precision": 0.9,
+        "recall": 0.75,
+        "f1-score": 0.8181818181818182,
+        "support": 60.0
+      },
+      "1": {
+        "precision": 0.9183673469387755,
+        "recall": 0.9183673469387755,
+        "f1-score": 0.9183673469387755,
+        "support": 49.0
+      },
+      "2": {
+        "precision": 0.8095238095238095,
+        "recall": 0.9444444444444444,
+        "f1-score": 0.8717948717948718,
+        "support": 18.0
+      },
+      "3": {
+        "precision": 0.23076923076923078,
+        "recall": 0.5,
+        "f1-score": 0.3157894736842105,
+        "support": 6.0
+      },
+      "accuracy": 0.8270676691729323,
+      "macro avg": {
+        "precision": 0.714665096807954,
+        "recall": 0.778202947845805,
+        "f1-score": 0.731033377649919,
+        "support": 133.0
+      },
+      "weighted avg": {
+        "precision": 0.8643311575642403,
+        "recall": 0.8270676691729323,
+        "f1-score": 0.8396838618445267,
+        "support": 133.0
+      }
+    },
+    "confusion_matrix": [
+      [
+        45,
+        4,
+        1,
+        10
+      ],
+      [
+        4,
+        45,
+        0,
+        0
+      ],
+      [
+        1,
+        0,
+        17,
+        0
+      ],
+      [
+        0,
+        0,
+        3,
+        3
+      ]
+    ]
+  }
+}

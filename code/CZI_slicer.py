@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive CZI tiling and YOLO-to-COCO inference pipeline.
+"""Interactive CZI tiling and segmentation-to-COCO inference pipeline.
 
 The module deliberately keeps CZI I/O, preview selection, detection, and workflow
 coordination as separate classes.  Heavy optional dependencies are imported only
@@ -90,7 +90,6 @@ def validate_settings(settings: Mapping[str, Any]) -> Dict[str, Any]:
         "segmentation_model": None,
         "class_definition": None,
         "confidence": 0.25,
-        "matching_iou_threshold": 0.1,
         "largest_component": True,
         "device": None,
     }
@@ -464,11 +463,9 @@ def _result_detections(
     names = getattr(result, "names", {})
     height, width = map(int, result.orig_shape)
     detections: List[Dict[str, Any]] = []
-    mask_object, keypoint_object = getattr(result, "masks", None), getattr(result, "keypoints", None)
+    mask_object = getattr(result, "masks", None)
     polygons = getattr(mask_object, "xy", None) if mask_object is not None else None
     mask_data = getattr(mask_object, "data", None) if mask_object is not None else None
-    keypoint_xy = _numpy(getattr(keypoint_object, "xy", None)) if keypoint_object is not None else np.empty((0,))
-    keypoint_conf = _numpy(getattr(keypoint_object, "conf", None)) if keypoint_object is not None else np.empty((0,))
     for index, box in enumerate(xyxy):
         x0, y0, x1, y1 = map(float, box)
         if max(box) <= 1.0:
@@ -493,81 +490,28 @@ def _result_detections(
                 polygon[:, 0] *= width
                 polygon[:, 1] *= height
             record["segmentation"] = [polygon.reshape(-1).tolist()] if polygon.shape[0] >= 3 else []
-        if keypoint_xy.size and index < len(keypoint_xy):
-            points = keypoint_xy[index].astype(float)
-            conf = keypoint_conf[index] if keypoint_conf.size and index < len(keypoint_conf) else None
-            keypoints: List[float] = []
-            for point_index, (x, y) in enumerate(points[:2]):
-                visibility = 2 if conf is None or float(conf[point_index]) > 0 else 0
-                keypoints.extend([float(x), float(y), visibility])
-            while len(keypoints) < 6:
-                keypoints.extend([0.0, 0.0, 0])
-            record["keypoints"] = keypoints
-            record["num_keypoints"] = sum(keypoints[i] > 0 for i in (2, 5))
         detections.append(record)
     return detections
-
-
-def _iou(first: Sequence[float], second: Sequence[float]) -> float:
-    ax0, ay0, ax1, ay1 = first
-    bx0, by0, bx1, by1 = second
-    intersection = max(0.0, min(ax1, bx1)-max(ax0, bx0)) * max(0.0, min(ay1, by1)-max(ay0, by0))
-    union = max(0.0, ax1-ax0)*max(0.0, ay1-ay0) + max(0.0, bx1-bx0)*max(0.0, by1-by0) - intersection
-    return intersection / union if union else 0.0
-
-
-def matching_predictions(
-    segmentation: Sequence[Dict[str, Any]],
-    keypoints: Sequence[Dict[str, Any]],
-    iou_threshold: float = 0.1,
-) -> List[Dict[str, Any]]:
-    """Greedily attach each pose prediction to one segmentation by bbox IoU."""
-    candidates = sorted(
-        ((_iou(seg["bbox_xyxy"], pose["bbox_xyxy"]), si, pi) for si, seg in enumerate(segmentation) for pi, pose in enumerate(keypoints)),
-        reverse=True,
-    )
-    matched_seg, matched_pose = set(), set()
-    output = [dict(item) for item in segmentation]
-    for iou, seg_index, pose_index in candidates:
-        if iou < iou_threshold:
-            break
-        if seg_index in matched_seg or pose_index in matched_pose:
-            continue
-        pose = keypoints[pose_index]
-        if "keypoints" in pose:
-            output[seg_index]["keypoints"] = list(pose["keypoints"])
-            output[seg_index]["num_keypoints"] = int(pose.get("num_keypoints", 2))
-            output[seg_index]["keypoint_score"] = float(pose["score"])
-        matched_seg.add(seg_index)
-        matched_pose.add(pose_index)
-    return output
 
 
 def yolo_to_coco_adapter_complete(
     image_name: str,
     segmentation_result: Any,
-    keypoint_result: Any = None,
     image_metadata: Optional[Union[TileMetadata, Mapping[str, Any]]] = None,
-    matching_function: Callable = matching_predictions,
-    matching_iou_threshold: float = 0.1,
+    keypoint_predictor: Optional[Any] = None,
     categories: Optional[Sequence[Mapping[str, Any]]] = None,
     largest_component: bool = True,
 ) -> Dict[str, Any]:
-    """Convert and combine segmentation + two-keypoint YOLO results.
+    """Convert segmentation results and predict head/tail from each outline.
 
     Unlike the older file-writing adapter, this returns a COCO fragment so a
     caller can accumulate many images and write atomically at the end.
     """
     segmentation_result = _one_result(segmentation_result)
-    keypoint_result = _one_result(keypoint_result)
-    primary = segmentation_result if segmentation_result is not None else keypoint_result
-    
-    if primary is None:
-        raise ValueError("At least one YOLO result is required")
-    height, width = map(int, primary.orig_shape)
-    seg = _result_detections(segmentation_result, largest_component=largest_component)
-    pose = _result_detections(keypoint_result)
-    combined = matching_function(seg, pose, matching_iou_threshold) if seg else pose
+    if segmentation_result is None:
+        raise ValueError("A YOLO segmentation result is required")
+    height, width = map(int, segmentation_result.orig_shape)
+    detections = _result_detections(segmentation_result, largest_component=largest_component)
     custom: Dict[str, Any] = {}
     if isinstance(image_metadata, TileMetadata):
         custom = {
@@ -584,7 +528,10 @@ def yolo_to_coco_adapter_complete(
     category_list = [dict(category) for category in (categories or [])]
     categories_by_name = {str(category["name"]): category for category in category_list}
     categories_by_id = {int(category["id"]): category for category in category_list}
-    for item in combined:
+    for item in detections:
+        polygons = item.get("segmentation", [])
+        if not polygons:
+            continue  # No outline exists for the CNN to use.
         x0, y0, x1, y1 = item["bbox_xyxy"]
         category_name = str(item["category_name"])
         configured_category = categories_by_name.get(category_name)
@@ -602,9 +549,22 @@ def yolo_to_coco_adapter_complete(
             "iscrowd": 0,
             "score": float(item["score"]),
         }
-        for field in ("segmentation", "keypoints", "num_keypoints", "keypoint_score"):
-            if field in item:
-                annotation[field] = item[field]
+        annotation["segmentation"] = polygons
+        if keypoint_predictor is not None:
+            # The largest polygon is the same training convention used by the CNN.
+            def polygon_area(polygon: Sequence[float]) -> float:
+                vertices = np.asarray(polygon, dtype=float).reshape(-1, 2)
+                return abs(np.dot(vertices[:, 0], np.roll(vertices[:, 1], -1)) -
+                           np.dot(vertices[:, 1], np.roll(vertices[:, 0], -1))) / 2
+
+            outline = np.asarray(max(polygons, key=polygon_area), dtype=float).reshape(-1, 2)
+            points, probabilities = keypoint_predictor.predict(outline)
+            points = np.asarray(points, dtype=float)
+            if points.shape != (2, 2) or not np.isfinite(points).all():
+                raise ValueError("Keypoint CNN must return two finite (x, y) points")
+            annotation["keypoints"] = [float(value) for point in points for value in (*point, 2)]
+            annotation["num_keypoints"] = 2
+            annotation["keypoint_probability"] = np.asarray(probabilities, dtype=float).tolist()
         annotations.append(annotation)
         if category_id not in categories_by_id:
             category = {
@@ -621,7 +581,7 @@ def yolo_to_coco_adapter_complete(
 
 
 class DetectorIO:
-    """Externally callable two-model detector with lazy Ultralytics loading."""
+    """YOLO segmentation followed by a reusable outline keypoint CNN."""
 
     def __init__(
         self,
@@ -629,8 +589,6 @@ class DetectorIO:
         keypoint_model: Optional[Union[str, Path, Any]],
         confidence: float = 0.25,
         device: Optional[str] = None,
-        matching_function: Callable = matching_predictions,
-        matching_iou_threshold: float = 0.1,
         class_definition: Optional[Union[str, Path]] = None,
         largest_component: bool = True,
     ):
@@ -638,11 +596,11 @@ class DetectorIO:
         self.keypoint_source = keypoint_model
         self.confidence = float(confidence)
         self.device = device
-        self.matching_function = matching_function
-        self.matching_iou_threshold = float(matching_iou_threshold)
         self.largest_component = bool(largest_component)
         self.categories = load_class_definition(class_definition)
         self._validate_checkpoint(self.segmentation_source, "segmentation_model")
+        if self.keypoint_source is None:
+            raise ValueError("keypoint_model must be a 1D CNN checkpoint or predictor")
         self._validate_checkpoint(self.keypoint_source, "keypoint_model")
         self._segmentation_model = None
         self._keypoint_model = None
@@ -661,7 +619,7 @@ class DetectorIO:
         try:
             from ultralytics import YOLO
         except ImportError as exc:
-            raise ImportError("DetectorIO requires ultralytics; install it in worm_analytic_suite") from exc
+            raise ImportError("DetectorIO requires ultralytics") from exc
         checkpoint = Path(source).expanduser().resolve()
         model = YOLO(str(checkpoint))
         actual_task = getattr(model, "task", None)
@@ -672,29 +630,34 @@ class DetectorIO:
             )
         return model
 
-    def _models(self) -> Tuple[Any, Any]:
+    def _segmentation_detector(self) -> Any:
         if self._segmentation_model is None:
             self._segmentation_model = self._load(
                 self.segmentation_source, "segment", "segmentation_model"
             )
-        if self._keypoint_model is None:
-            self._keypoint_model = self._load(
-                self.keypoint_source, "pose", "keypoint_model"
-            )
-        return self._segmentation_model, self._keypoint_model
+        return self._segmentation_model
 
-    def predict(self, image: Union[str, Path, np.ndarray, Image.Image]) -> Tuple[Any, Any]:
-        """Run either or both configured models on one user-provided image."""
-        seg_model, pose_model = self._models()
-        if seg_model is None and pose_model is None:
-            raise ValueError("No segmentation_model or keypoint_model configured")
+    def _outline_predictor(self) -> Any:
+        if self._keypoint_model is None:
+            if hasattr(self.keypoint_source, "predict"):
+                self._keypoint_model = self.keypoint_source
+            else:
+                from kpt_segmentation import OutlineKeypointPredictor
+                self._keypoint_model = OutlineKeypointPredictor(
+                    Path(self.keypoint_source).expanduser().resolve(), device=self.device or "cpu"
+                )
+        return self._keypoint_model
+
+    def predict(self, image: Union[str, Path, np.ndarray, Image.Image]) -> Any:
+        """Return the raw YOLO segmentation result for one image."""
+        seg_model = self._segmentation_detector()
+        if seg_model is None:
+            raise ValueError("segmentation_model is required")
         kwargs = {"conf": self.confidence, "verbose": False}
         if self.device is not None:
             kwargs["device"] = self.device
         source = np.asarray(image) if isinstance(image, Image.Image) else str(image) if isinstance(image, Path) else image
-        seg_result = seg_model.predict(source=source, **kwargs)[0] if seg_model is not None else None
-        pose_result = pose_model.predict(source=source, **kwargs)[0] if pose_model is not None else None
-        return seg_result, pose_result
+        return _one_result(seg_model.predict(source=source, **kwargs))
 
     def predict_coco(
         self,
@@ -702,13 +665,12 @@ class DetectorIO:
         image_name: Optional[str] = None,
         image_metadata: Optional[Union[TileMetadata, Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        seg, pose = self.predict(image)
+        seg = self.predict(image)
+        keypoint_predictor = self._outline_predictor()
         name = image_name or (Path(image).name if isinstance(image, (str, Path)) else "image.png")
         
         return yolo_to_coco_adapter_complete(
-            name, seg, pose, image_metadata,
-            matching_function=self.matching_function,
-            matching_iou_threshold=self.matching_iou_threshold,
+            name, seg, image_metadata, keypoint_predictor=keypoint_predictor,
             categories=self.categories,
             largest_component=self.largest_component,
         )
@@ -734,7 +696,6 @@ class Slicer:
         self.detector = detector or DetectorIO(
             self.settings["segmentation_model"], self.settings["keypoint_model"],
             self.settings["confidence"], self.settings["device"],
-            matching_iou_threshold=self.settings["matching_iou_threshold"],
             class_definition=self.settings["class_definition"],
             largest_component=self.settings["largest_component"],
         )
@@ -813,7 +774,7 @@ detector_io = DetectorIO
 
 
 def _main() -> None:
-    parser = argparse.ArgumentParser(description="Tile CZI files and run segmentation/pose YOLO inference")
+    parser = argparse.ArgumentParser(description="Tile CZI files and run segmentation plus outline keypoint inference")
     parser.add_argument("czi", nargs="+", help="One or more CZI files")
     parser.add_argument("--settings", required=True, help="JSON settings file")
     parser.add_argument("--no-preview", action="store_true", help="Process every tile without opening Tk")
@@ -826,38 +787,3 @@ def _main() -> None:
 
 if __name__ == "__main__":
     _main()
-    
-"""
-Original prompt: 
-
-Oi chatty, my mate, I have this ZEISS image format exporter tool. It is based on the pylibCZIrw Library. It deals with large composite images from zeiss czi files. I need a tool that allows me to slice this huge image assembly in defined tiles and pass it by a machine-vision detector based on YOLO models for predictions and collect the predictions and save them in COCO format.
-
-So I would suggest the following general layout:
-SLICER (parent class)
-Czi_preview (independent, allows modify tiling)
-Zeiss_image_io (independent, handles czi images)
-detector_io
-The input settings to SLICER should be structured like this: 
-
-Settings = {	“orig_tile_size”: [5200,5200], #x and y 
-		“target_tile_size”: [1300,1300], #x and y
-		“tiling_overlap”: [0.2,0.2],#x and y
-		“output_directory”: “/some/directory/path/as/string”,
-		“exported_channels”: [], # default is empty list means brightfield only, but could be something like  [0,1] for channels 0 and 1 for fluorescence channels.  
-		“keypoint_model”: “path/to/model”,
-“segmenation_model”: “path/to/model”,
-Slicer (parent class, handles slicer_czi, and the detector) takes file names (czi files as a list), settings and an output directory as input. It should be able to sequentially process czi image files. Slice them. pass them by the detector. It makes sure that saved image names and prediction results are named in a consistent manner. In the end It provides a small overview report of how many predicted instances for each czi base image of each class. When conducting the slicing operation on the CZI file, it needs the image sizes of individual tiles (x, y, by square by default), in pixels and the ouput image size (necessary for scaling it to the detector resolution), as well as an overlap definition (x and y overlaps ranging from 0 to 0.9).
-Before slicing the czi images, it fetches an overview image for each CZI file and feeds it to czi_preview function. The czi_preview function lets the user blacklist some of the tiles. It does this for all the czi files before slicing them. Then it conducts the actual slicing of the images by calling zeiss_image_io function to sequentially get the images of green listed tiles and metadata from the czi files. It saves the images in the in a subdirectory of the output folder that bears the same base name as the zeiss czi base image name. It returns images and image metadata to slicer. Slicer then passes the images to the detector_io and fetches the predictions and saves them. So for each sub image in the coco json, it adds the following custom fields: ‘orig_czi_name’: name of the czi, ‘orig_image_position’: [array with all the values that position the subimage in the larger parent czi image], “orig_pixel_size”: pixelsize in the czi, “sub_pixel_size”:pixel size in the subimage. Each czi file gets an independent COCO file with the same base name saved in the output directory. 
-
-czi_preview function: It receives an overview image and the slicing grid information and then presents it in a Tkinter UI (similar to czi_viewer). It displays the image, image name and overlays the image with the slicing grid (individual tiles are individual rectangles with a clear center point). The user can then click on the center dots to disable or enable again individual imaging squares. Each click toggles the status of the tiles. Default: all tiles active (being exported). Active tiles and center points should colored green, inactive ones should be colored red. There should be an accept button, that accepts the selection, and decline all button that erases all tiles from selection (no slicing no predictions, exempt czi from processing). Upon accepting the preview compiles a list of the the tiles that are to be exported and returns them to Slicer. 
-zeiss_image_io function should handle the image exports from the czi files. It should be able to export tiles and overview images (please look at CZViewer_v7.py for reference). It also should return metadata (foremost pixel size in the original and the scaled image). The function should also scale down the image to the defined size (settings “target_tile_size” and provide the corrected pixelsize). For tiling it should return images and metadata but it should also save the images as png file as specified above (location and name). Right now we only have bright field images in future there can also be fluorescence channels associated so make sure that ZEISS_image_io handles the dimensionality correctly (look at CZViewer_v7.py for reference). Make brightfield only the default, but implement it in a way that in future any flagged fluorescence image can be exported and saved as a separate image. So far there is no z-stacking. You can try to look at the test.czi to check the dimensionality. Try to work with the pylibCZIrw library but let me know if it is not stable or problematic.  
-Detector_io: This should pass each image by the two separate yolo models one provides semantic segmentation the other one keypoint segmentation. It should be able to match head and tail keypoints between the two models by looking at the overlap in the bounding boxes. (make this a modular function that can be swapped out, call it matching predictions). Please process the predictions so that they can fit the coco format. Please use yolo_to_coco_adapter in coco_to_yolo.py for this. Make a new version that is called yolo_to_coco_adapter_complete that incorporates also the keypoints keypoints will always be 2 and x y visibility format. Please also make detector IO also callable from the outside so that single images can passed by the user. Right now the models are not fully ready and can’t be tested. But they are yolo8 and yolov26 models).  
-I have placed an example czi file (test.czi) into the example folder. Code is in the code folder. 
-Please logically structure the code and comment it so that it is human-debugable :) 
-Please use the worm_analytic_suite conda pipeline. (conda activate worm_analytic_suite)
-Please contain everything in “CZI_slicer.py” Also please try to use python packages you find in the example files and that are installed in worm_analytic_suite environment. 
-
-Thankies mate. 
-
-    
-"""

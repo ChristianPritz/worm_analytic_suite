@@ -2,6 +2,6 @@
   "output_directory": "output",
   "class_definition": "class_colors.csv",
   "segmentation_model": "/full/path/to/segmentation_model.pt",
-  "keypoint_model": "/full/path/to/keypoint_model.pt",
+  "keypoint_model": "code/kpt_segmentation/code/kpt_segmentation/worm_keypoints.pt",
   "device": "cpu"
 }

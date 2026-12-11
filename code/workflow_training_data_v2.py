@@ -12,98 +12,6 @@ from annotation_tool_v13 import AnnotationTool
 
 from merge_coco_datasets import merge_coco_datasets
 
-# Merge json paths 
-
-
-#joining all the subdatasets into a single COCO dataset 
-
-im_path = "/media/my_device/training data/worm_outline_training_dat/images"
-json_list = ["/media/my_device/training data/worm_outline_training_dat/OSM6G1.json",
-"/media/my_device/training data/worm_outline_training_dat/wt_N2_control.json",
-"/media/my_device/training data/worm_outline_training_dat/annotations_areas.json"]
-output_name = "/media/my_device/training data/worm_outline_training_dat/merged_sets.json"
-
-merge_coco_datasets(
-    image_folder=im_path,
-    json_files=json_list,
-    output_filename=output_name
-)
-
-coco_points = "/home/wormulon/models/worm_analytic_suite_lite/annotations_points.csv"
-class_csv = "/home/wormulon/models/worm_analytic_suite/class_colors.csv"
-tool = AnnotationTool(im_path,coco_points,output_name,class_csv)
-
-
-
-
-
-json_file = "" 
-
-train_json = ""
-val_json =  ""
-
-base_Dir_yolo_files = ""
-
-# partition the COCO data set into training and validation data.
-coco_train = '/media/my_device/training data/worm_outline_training_dat/split_dataset/train.json'
-coco_val = '/media/my_device/training data/worm_outline_training_dat/split_dataset/val.json'
-
-COCO_base = output_name
-
-split_coco_annotations(
-    COCO_base,
-    coco_train,
-    coco_val,
-    train_ratio=0.9)
-
-
-
-
-# clean the json files. 
-
-inspect_and_verify_coco(
-    coco_train,
-    delete_invalid=False,
-    shrink_keypoints=True)
-
-inspect_and_verify_coco(
-    coco_val,
-    delete_invalid=False,
-    shrink_keypoints=True)
-
-
-
-coco_train_clean = "/media/my_device/training data/worm_outline_training_dat/split_dataset/train_verified.json"
-coco_val_clean = "/media/my_device/training data/worm_outline_training_dat/split_dataset/train_verified.json"
-# converting the COCO data set into a YOLO data set
-
-yolo_base_path = "/media/my_device/training data/worm_outline_training_dat/Yolo dataset/"
-baseDir_img = "/media/my_device/training data/worm_outline_training_dat/images"
-baseDir = "/media/my_device/training data/worm_outline_training_dat/Yolo dataset"
-convert_coco_json(
-        src_img_dir = baseDir_img, 
-        json_path=coco_train_clean,
-        images_dir=yolo_base_path + "/images/train",
-        output_dir=yolo_base_path + "/labels/train",
-        base_dir=baseDir,
-        use_segments=True,
-        use_keypoints=False,
-        label="train_")
-
-
-convert_coco_json(
-        src_img_dir = baseDir_img, 
-        json_path=coco_val_clean,
-        images_dir=yolo_base_path + "images/val",
-        output_dir=yolo_base_path + "labels/val",
-        base_dir=baseDir,
-        use_segments=True,
-        use_keypoints=False,
-        label = "val_"
-    )
-
-
-
 
 # ACTUAL TRAINING##############################################################
 import cv2
@@ -165,21 +73,24 @@ dataset_yaml = "/media/my_device/training data/worm_outline_training_dat/Yolo da
 # Choose a pre-trained YOLOv8 segmentation model (nano, small, medium, large)
 # For RTX 4070 Ti, medium should be fine for reasonable speed
 #model = YOLO("yolov8m-seg.pt")  # segmentation pre-trained model
-model = YOLO("yolov8l-seg.pt") # slower but better(er)
-
+#model = YOLO("yolov8l-seg.pt") # slower but better(er)
+#model = YOLO("/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_III.pt")
+model = YOLO("/home/wormulon/models/worm_analytic_suite/code/runs/segment/YOLO_training/worm_segmentation_custom/weights/best.pt")
 
 model.train(
     data=dataset_yaml,
-    imgsz=1280, 
-    epochs=300,
-    batch=4, # increase if enough memory remains...  
+    imgsz=1280,
+    epochs=1200,
+    batch=2,
     device=0,
     workers=4,
     name="worm_segmentation_custom",
     project="YOLO_training",
     exist_ok=True,
 
-    # 🔬 geometric
+    overlap_mask=False, #This might be useful for touching instances... 
+    
+    # Geometric augmentation
     degrees=30,
     translate=0.15,
     scale=0.2,
@@ -187,30 +98,37 @@ model.train(
     fliplr=0.5,
     flipud=0.5,
 
-    # 🎨 color
+    # Color augmentation
     hsv_h=0.015,
     hsv_s=0.5,
     hsv_v=0.4,
 
-    # 🧪 optional
+    # Other augmentation
     mosaic=0.1,
     mixup=0.0,
-    close_mosaic=200, # switches is off in the last 10 epochs. #1.0,          # mosaic augmentation
-       # mixup augmentation
+    close_mosaic=200,
+    
+    #memory optimization
+    amp=True, #Automatic Mixed Precision (AMP), which uses lower-precision floating-point calculations where possible.
+    cache=False,
+    
+    # Model checkpoint saving
+    save=True,
+    save_period=10,
 )
-model.save("/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_III.pt")
+model.save("/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_V.pt")
 
 
 #Run inference:
 
 # Load trained model
-model = YOLO("/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_III.pt")
+model = YOLO("/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_V.pt")
 # Run prediction
 image_path = "/media/my_device/worm analytic suite/YOLO dataset/images/val/C_LH_G2_T3_040925rep3_20251105_131348_6.png"
 image_path = "/home/wormulon/Downloads/export_LH_G1_image4.png"
 
 
-model = YOLO("/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_III.pt")
+model = YOLO("/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_V.pt")
 
 json_path =  "/home/wormulon/Downloads/temp/to_correct.json"
 search_path = "/home/wormulon/Downloads/temp/OSM6_NG_R2_T1_070526_rep2/*"

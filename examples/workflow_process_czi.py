@@ -296,10 +296,12 @@ settings = {"orig_tile_size" : [5200,5200], #x and y
             "output_directory": "/home/wormulon/Downloads/temp",
             "exported_channels": [], # default is empty list means brightfield only, but could be something like  [0,1] for channels 0 and 1 for fluorescence channels.  
             "class_definition": "/home/wormulon/models/worm_analytic_suite/class_colors.csv",
-            "keypoint_model" : "/home/wormulon/models/worm_analytic_suite_lite/code/runs/pose/runs/worm_pose/yolo8m_1280-3/weights/best.pt",
-            "segmentation_model": "/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_III.pt",
+            "keypoint_model" : "/media/my_device/training data/worm_outline_training_dat/trained_models/worm_keypoints.pt",
+            "segmentation_model": "/media/my_device/training data/worm_outline_training_dat/trained_models/worm_seg_YOLO8_V.pt",
+            "artifact_suppression_model":"/media/my_device/training data/worm_outline_training_dat/trained_models/artifact_classifier.joblib",
             "confidence":0.1,
             "device":"cpu",
+            "permitted_classes":[1,2],
             }
 
 czi_list = ["/home/wormulon/Downloads/temp/OSM6_NG_R2_T1_070526_rep2.czi"]
@@ -350,11 +352,13 @@ tool = AnnotationTool(image_path,COCO_points,json_path,class_csv)
 
 json_path =  "/home/wormulon/Downloads/temp/OSM6_NG_R2_T1_070526_rep2.json"
 image_path = "/home/wormulon/Downloads/temp/OSM6_NG_R2_T1_070526_rep2/"
+
+#calculate wormiformity is only for analytics to train the artifact suppression classifier
 a = calculate_wormiformity(json_path,debug=True,image_path=image_path)
 
 #input can be a or a_annotated when loaded
 
-a_annotated = annotate_wormiformity(a_annotated,
+a_annotated = annotate_wormiformity(a,
                                     '/home/wormulon/Downloads/temp/OSM6_NG_R2_T1_070526_rep2.npy',
                                     np.array([0,1,2,3]))
 a_annotated = read_wormiformity_data('/home/wormulon/Downloads/temp/OSM6_NG_R2_T1_070526_rep2.npy')
@@ -419,9 +423,17 @@ plt.show()
 
 
 # =============================================================================
+#  Artifact suppression
+# =============================================================================
+suppression_report = suppress_artifacts(json_path, settings)
+print("Artifact suppression:", suppression_report)
+
+# =============================================================================
 # proofreading the overlap between instances
 # =============================================================================
 
-settings = {"min_overlap":0.95,"keep_rule":"area" }
+settings = {"min_overlap":0.95,"keep_rule":"worm_probability" }
 proofread_annotations(json_path,settings)
 
+#verifying the changes
+tool = AnnotationTool(image_path,COCO_points,json_path,class_csv)

@@ -73,20 +73,37 @@ def test_merge_assigns_coco_image_and_annotation_ids():
     assert coco["annotations"][0]["category_id"] == 4
 
 
-def test_detector_passes_path_to_yolo_as_file_name():
+def test_detector_passes_path_to_yolo_and_attaches_cnn_points():
     class RecordingModel:
         def __init__(self):
             self.source = None
 
         def predict(self, source, **kwargs):
             self.source = source
-            return [SimpleNamespace()]
+            result = _result()
+            result.boxes.xyxy = np.array([[10, 20, 50, 80], [100, 20, 140, 80]], dtype=float)
+            result.boxes.cls = np.array([3, 3], dtype=float)
+            result.boxes.conf = np.array([0.9, 0.8], dtype=float)
+            result.masks.xy.append(np.array([[100, 20], [140, 20], [140, 80]], dtype=float))
+            return [result]
+
+    class RecordingKeypoints:
+        def __init__(self):
+            self.outlines = []
+
+        def predict(self, outline):
+            self.outlines.append(outline.copy())
+            x_offset = outline[:, 0].min()
+            return np.array([[x_offset + 10, 30], [x_offset + 30, 70]]), np.array([0.8, 0.9])
 
     segmentation = RecordingModel()
-    keypoints = RecordingModel()
+    keypoints = RecordingKeypoints()
     detector = DetectorIO(segmentation, keypoints)
 
-    detector.predict(Path("saved-tile.png"))
+    fragment = detector.predict_coco(Path("saved-tile.png"))
 
     assert segmentation.source == "saved-tile.png"
-    assert keypoints.source == "saved-tile.png"
+    assert len(keypoints.outlines) == 2
+    assert fragment["annotations"][0]["keypoints"] == [20, 30, 2, 40, 70, 2]
+    assert fragment["annotations"][0]["num_keypoints"] == 2
+    assert fragment["annotations"][1]["keypoints"] == [110, 30, 2, 130, 70, 2]

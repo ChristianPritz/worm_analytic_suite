@@ -265,6 +265,86 @@ def calculate_wormiformity(
     return None
 
 
+def suppress_artifacts(json_path: str, settings: dict) -> dict:
+    """Score COCO segmentations and retain only the requested artifact classes.
+
+    ``worm_probability`` is the classifier's probability for ``artifact_class``.
+    Annotation IDs are rebuilt consecutively; image IDs and their references
+    are preserved. The input JSON is replaced only after all predictions succeed.
+    """
+    from artifact_classification.artifact_classifier import load_classifier
+
+    model_path = settings["artifact_suppression_model"]
+    permitted = settings["permitted_classes"]
+    if isinstance(permitted, (str, bytes)) or not isinstance(permitted, (list, tuple, set)):
+        raise ValueError("permitted_classes must be a collection of class IDs")
+    if any(type(value) is not int or value not in range(4) for value in permitted):
+        raise ValueError("permitted_classes must contain only integer IDs 0 through 3")
+    permitted = set(permitted)
+    model = load_classifier(model_path)
+    if not hasattr(model, "predict_proba"):
+        raise ValueError("artifact_suppression_model must support predict_proba")
+
+    path = Path(json_path)
+    with path.open(encoding="utf-8") as handle:
+        coco = json.load(handle)
+    images = {image["id"]: image for image in coco.get("images", [])}
+    if len(images) != len(coco.get("images", [])):
+        raise ValueError("COCO images contain duplicate IDs")
+
+    annotations = coco.get("annotations", [])
+    vectors = []
+    for annotation in annotations:
+        image = images.get(annotation.get("image_id"))
+        if image is None:
+            raise ValueError(f"annotation {annotation.get('id')} refers to a missing image")
+        if "segmentation" not in annotation:
+            raise ValueError(f"annotation {annotation.get('id')} has no segmentation")
+        vectors.append(calculate_shape_vector(
+            annotation["segmentation"], (image["height"], image["width"])
+        ))
+
+    retained = []
+    counts = {class_id: 0 for class_id in range(4)}
+    if vectors:
+        matrix = np.vstack(vectors)
+        predicted = model.predict(matrix)
+        probabilities = model.predict_proba(matrix)
+        classes = np.asarray(model.classes_, dtype=int)
+        if (probabilities.shape != (len(vectors), len(classes)) or
+                predicted.shape != (len(vectors),) or
+                not np.isfinite(probabilities).all()):
+            raise ValueError("Classifier returned invalid probabilities")
+        class_columns = {int(class_id): column for column, class_id in enumerate(classes)}
+        for annotation, vector, class_id, row in zip(annotations, vectors, predicted, probabilities):
+            class_id = int(class_id)
+            if class_id not in class_columns or class_id not in counts:
+                raise ValueError(f"Classifier returned unexpected class {class_id}")
+            counts[class_id] += 1
+            if class_id not in permitted:
+                continue
+            annotation["shape_vector"] = vector.tolist()
+            annotation["has_hole"] = bool(vector[-2])
+            annotation["rim_score"] = float(vector[-1])
+            annotation["artifact_class"] = class_id
+            annotation["worm_probability"] = float(row[class_columns[class_id]])
+            annotation.pop("wormiformity", None)
+            annotation["id"] = len(retained) + 1
+            retained.append(annotation)
+    coco["annotations"] = retained
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
+                                     prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(coco, handle, indent=2, allow_nan=False)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
+    os.replace(temporary, path)
+    return {"annotations_before": len(annotations), "annotations_after": len(retained),
+            "removed": len(annotations) - len(retained), "predicted_classes": counts}
+
+
 score_coco_segmentations = calculate_wormiformity
 
 
@@ -420,7 +500,7 @@ read_data = read_wormiformity_data
 
 __all__ = [
     "FEATURE_NAMES", "calculate_shape_vector", "score_wormiformity",
-    "calculate_wormiformity", "score_coco_segmentations",
+    "calculate_wormiformity", "score_coco_segmentations", "suppress_artifacts",
     "delete_low_wormiformity", "annotate_wormiformity",
     "save_wormiformity_data", "read_wormiformity_data", "save_data", "read_data",
 ]

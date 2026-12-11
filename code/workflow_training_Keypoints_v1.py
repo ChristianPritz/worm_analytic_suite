@@ -4,168 +4,362 @@
 Created on Fri Feb 20 12:35:27 2026
 
 @author: wormulon
+
+
 """
 
-from coco_to_yolo import *
-from measurements import *
-from annotation_tool_v13 import AnnotationTool
+import random
+from pathlib import Path
+
+import cv2
+import matplotlib.pyplot as plt
+import numpy as np
 
 
-images_dir = "/media/my_device/training data/worm_outline_training_dat/images"
+def plot_random_yolo_pose_samples(
+    images_dir,
+    labels_dir,
+    n=12,
+    seed=None,
+    figsize=(16, 12),
+    show_boxes=True,
+    show_class=True,
+):
+    """
+    Randomly plot images from a YOLO pose dataset.
+
+    Keypoints:
+        Keypoint 0 (head): '+'
+        Keypoint 1 (tail): 'o'
+
+    Expected YOLO pose label format:
+        class_id x_center y_center width height
+        head_x head_y head_visibility
+        tail_x tail_y tail_visibility
+
+    Coordinates are normalized to [0, 1].
+    """
+
+    images_dir = Path(images_dir)
+    labels_dir = Path(labels_dir)
+
+    image_extensions = {
+        ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"
+    }
+
+    image_paths = [
+        p for p in images_dir.iterdir()
+        if p.suffix.lower() in image_extensions
+    ]
+
+    if not image_paths:
+        raise ValueError(f"No images found in {images_dir}")
+
+    if seed is not None:
+        random.seed(seed)
+
+    n = min(n, len(image_paths))
+    selected_images = random.sample(image_paths, n)
+
+    ncols = min(3, n)
+    nrows = int(np.ceil(n / ncols))
+
+    fig, axes = plt.subplots(
+        nrows,
+        ncols,
+        figsize=figsize,
+        squeeze=False,
+    )
+
+    for ax, image_path in zip(axes.flat, selected_images):
+
+        image = cv2.imread(str(image_path))
+
+        if image is None:
+            ax.set_title(f"Could not read {image_path.name}")
+            ax.axis("off")
+            continue
+
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+        H, W = image.shape[:2]
+
+        ax.imshow(image)
+
+        label_path = labels_dir / f"{image_path.stem}.txt"
+
+        n_instances = 0
+
+        if label_path.exists():
+
+            with open(label_path, "r") as f:
+
+                for line in f:
+
+                    values = line.strip().split()
+
+                    if not values:
+                        continue
+
+                    values = list(map(float, values))
+
+                    if len(values) < 11:
+                        continue
+
+                    class_id = int(values[0])
+
+                    # Bounding box
+                    cx, cy, bw, bh = values[1:5]
+
+                    # Head and tail keypoints
+                    head_x, head_y, head_v = values[5:8]
+                    tail_x, tail_y, tail_v = values[8:11]
+
+                    # Convert normalized coordinates to pixels
+                    cx *= W
+                    cy *= H
+                    bw *= W
+                    bh *= H
+
+                    head_x *= W
+                    head_y *= H
+
+                    tail_x *= W
+                    tail_y *= H
+
+                    n_instances += 1
+
+                    # Bounding box
+                    if show_boxes:
+                        rect = plt.Rectangle(
+                            (cx - bw / 2, cy - bh / 2),
+                            bw,
+                            bh,
+                            fill=False,
+                            edgecolor="yellow",
+                            linewidth=0.8,
+                        )
+                        ax.add_patch(rect)
+
+                    # Head: plus symbol
+                    if head_v > 0:
+                        ax.plot(
+                            head_x,
+                            head_y,
+                            marker="+",
+                            color="red",
+                            markersize=9,
+                            markeredgewidth=2,
+                            linestyle="none",
+                        )
+
+                    # Tail: circle symbol
+                    if tail_v > 0:
+                        ax.plot(
+                            tail_x,
+                            tail_y,
+                            marker="o",
+                            color="cyan",
+                            markersize=6,
+                            markeredgewidth=1.5,
+                            markerfacecolor="none",
+                            linestyle="none",
+                        )
+
+                    if show_class:
+                        ax.text(
+                            cx,
+                            cy,
+                            str(class_id),
+                            color="white",
+                            fontsize=7,
+                            bbox=dict(
+                                facecolor="black",
+                                alpha=0.6,
+                                pad=1,
+                            ),
+                        )
+
+        ax.set_title(
+            f"{image_path.name}\n"
+            f"Worms: {n_instances}",
+            fontsize=9,
+        )
+
+        ax.axis("off")
+
+    # Hide unused subplot axes
+    for ax in axes.flat[n:]:
+        ax.axis("off")
+
+    # Legend
+    from matplotlib.lines import Line2D
+
+    legend_elements = [
+        Line2D(
+            [0], [0],
+            marker="+",
+            color="red",
+            linestyle="none",
+            markersize=9,
+            markeredgewidth=2,
+            label="Head",
+        ),
+        Line2D(
+            [0], [0],
+            marker="o",
+            color="cyan",
+            markerfacecolor="none",
+            linestyle="none",
+            markersize=7,
+            label="Tail",
+        ),
+    ]
+
+    fig.legend(
+        handles=legend_elements,
+        loc="upper right",
+    )
+
+    plt.tight_layout()
+    plt.show()
+
+    return selected_images
+
+#The paths are defined in workflow file for dataset asssembly. 
+images_dir = "/media/my_device/training data/worm_outline_training_dat/Yolo dataset keypoints/images/train"
+labels_dir = "/media/my_device/training data/worm_outline_training_dat/Yolo dataset keypoints/labels/train"
 train_json = "/media/my_device/training data/worm_outline_training_dat/split_dataset/train_verified.json"
 val_json = "/media/my_device/training data/worm_outline_training_dat/split_dataset/val_verified.json"
 output_dir = "/media/my_device/training data/worm_outline_training_dat/Yolo dataset keypoints"
 
 
 
-convert_coco_to_yolo_pose(images_dir,
-                              train_json,
-                              val_json,
-                              output_dir,
-                              collapse_classes=True,
-                              skip_unannotated=True)
+plot_random_yolo_pose_samples(
+    images_dir,
+    labels_dir,
+    n=1,
+    figsize=(16, 12),
+    show_boxes=True,
+    show_class=True,
+)
 
+from pathlib import Path
 
-
-
-# ACTUAL TRAINING##############################################################
 from ultralytics import YOLO
-from infer_yolo_pose import *
+from infer_yolo_pose import view_yolo_pose_samples
 
 
-# ------------------------------------------------------------
-# Configuration
-# ------------------------------------------------------------
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
 
-DATA = "/media/my_device/training data/worm_outline_training_dat/Yolo dataset keypoints/dataset.yaml"
+DATA = (
+    "/media/my_device/training data/worm_outline_training_dat/"
+    "Yolo dataset keypoints/dataset.yaml"
+)
 
-MODEL = "yolov8l-pose.pt"#"yolo26l-pose.pt"
+# Folder containing previous training results
+RUN_DIR = Path(
+    "/home/wormulon/models/worm_analytic_suite/code/"
+    "runs/pose/runs/worm_pose/Heads_tails_yolo8l_1280_finetune-4"
+)
+
+LAST_CHECKPOINT = RUN_DIR / "weights" / "last.pt"
+BEST_CHECKPOINT = RUN_DIR / "weights" / "best.pt"
+
+
+# Training modes:
+#
+# "resume"   = continue interrupted training
+# "finetune" = train further from previously trained weights
+# "scratch"  = start a completely new training run
+#
+TRAINING_MODE = "scratch"
+
+
+# Used only when TRAINING_MODE = "scratch"
+#
+# "pretrained" = initialise from pretrained YOLO pose weights
+# "random"     = initialise from architecture YAML with random weights
+#
+SCRATCH_INITIALISATION = "random"
+
+
+# Model architecture
+MODEL_SIZE = "yolov8l"
+
 
 IMAGE_SIZE = 1280
-
-# Start conservatively with a 12 GB RTX 4070 Ti.
 BATCH_SIZE = 8
 
-EPOCHS = 300
+base_lr = 5e-3
+epochs = 500
 
 
 # =============================================================================
-#  Plot a few examples
+# INSPECT TRAINING SAMPLES
 # =============================================================================
+
 view_yolo_pose_samples(
     DATA,
     split="train",
-    indices=[0,15,28,27,83,99,77,100,150,160,170,180,190,200,210],
+    indices=[
+        0, 15, 28, 27, 83, 99, 77, 100,
+        150, 160, 170, 180, 190, 200, 210
+    ],
 )
 
 
+# =============================================================================
+# COMMON TRAINING PARAMETERS
+# =============================================================================
 
-# ------------------------------------------------------------
-# Load pretrained model
-# ------------------------------------------------------------
+TRAINING_ARGS = dict(
 
-model = YOLO(MODEL)
-
-
-# ------------------------------------------------------------
-# Train
-# ------------------------------------------------------------
-
-results = model.train(
     data=DATA,
-
-    # ========================================================
-    # Model / resolution
-    # ========================================================
 
     imgsz=IMAGE_SIZE,
     batch=BATCH_SIZE,
 
-    # Learning rate
-    #
-    # 1e-5 is extremely conservative for YOLO training.
-    # 1e-3 is a more typical starting point for fine-tuning.
-    lr0=1e-3,
-
-    # Optional final learning rate as a fraction of lr0.
-    lrf=0.01,
-
-    # 5 epochs of learning-rate warmup
-    warmup_epochs=5.0,
-
-    # ========================================================
-    # Training duration
-    # ========================================================
-
-    epochs=EPOCHS,
-
-    # ========================================================
-    # GPU
-    # ========================================================
+    epochs=epochs,
 
     device=0,
-
-    # Mixed precision
     amp=True,
-
-    # ========================================================
-    # Data loading
-    # ========================================================
-
     workers=4,
-
-    # Keep images on disk rather than caching them in RAM.
     cache=False,
 
-    # ========================================================
-    # Output
-    # ========================================================
+    optimizer="AdamW",
+    lr0=base_lr,
+    lrf=0.01,
+    warmup_epochs=5.0,
+    cos_lr=True,
 
     project="runs/worm_pose",
-    name="Heads_tails_yolo8l_1280",
 
-    # ========================================================
-    # Checkpoints
-    # ========================================================
+    exist_ok=False,
 
     save=True,
     save_period=10,
 
-    # ========================================================
-    # Validation
-    # ========================================================
-
     val=True,
-
-    # Stop if validation doesn't improve for 60 epochs.
     patience=60,
+    plots=True,
 
-    # ========================================================
-    # Augmentation
-    # ========================================================
-
-    # Conservative geometric augmentation
-    degrees=2.0,
+    # Geometric augmentation
+    degrees=5.0,
     translate=0.05,
-    scale=0.20,
-
-    # No shear/perspective initially
+    scale=0.15,
     shear=0.0,
     perspective=0.0,
 
-    # Horizontal and vertical flips
-    fliplr=0.5,
-    flipud=0.5,
+    # No flips: preserve orientation-dependent appearance
+    fliplr=0.0,
+    flipud=0.0,
 
-    # Disable mosaic initially.
+    # Initially disabled
     mosaic=0.0,
-
-    # Disable mixup initially.
     mixup=0.0,
-
-    # ========================================================
-    # Image-level augmentation
-    # ========================================================
 
     hsv_h=0.0,
     hsv_s=0.10,
@@ -173,10 +367,112 @@ results = model.train(
 )
 
 
+# =============================================================================
+# OPTION A: RESUME INTERRUPTED TRAINING
+# =============================================================================
 
+if TRAINING_MODE == "resume":
+
+    if not LAST_CHECKPOINT.is_file():
+        raise FileNotFoundError(
+            f"Checkpoint not found: {LAST_CHECKPOINT.resolve()}"
+        )
+
+    model = YOLO(str(LAST_CHECKPOINT))
+
+    # Restores optimizer, scheduler and epoch
+    results = model.train(resume=True)
+
+
+# =============================================================================
+# OPTION B: FINE-TUNE EXISTING MODEL
+# =============================================================================
+
+elif TRAINING_MODE == "finetune":
+
+    checkpoint = (
+        BEST_CHECKPOINT
+        if BEST_CHECKPOINT.is_file()
+        else LAST_CHECKPOINT
+    )
+
+    if not checkpoint.is_file():
+        raise FileNotFoundError(
+            f"No checkpoint found: {checkpoint.resolve()}"
+        )
+
+    model = YOLO(str(checkpoint))
+
+    TRAINING_ARGS["lr0"] = base_lr
+    TRAINING_ARGS["warmup_epochs"] = 3.0
+
+    TRAINING_ARGS["name"] = (
+        "Heads_tails_yolo8l_1280_finetune"
+    )
+
+    results = model.train(**TRAINING_ARGS)
+
+
+# =============================================================================
+# OPTION C: FRESH YOLO NETWORK
+# =============================================================================
+
+elif TRAINING_MODE == "scratch":
+
+    if SCRATCH_INITIALISATION == "pretrained":
+
+        # New training run with pretrained pose weights
+        model = YOLO(f"{MODEL_SIZE}-pose.pt")
+
+        print("\nInitialising fresh model from pretrained weights.")
+
+    elif SCRATCH_INITIALISATION == "random":
+
+        # Completely new architecture with random weights
+        model = YOLO(f"{MODEL_SIZE}-pose.yaml")
+
+        print("\nInitialising fresh model with RANDOM weights.")
+
+    else:
+        raise ValueError(
+            "SCRATCH_INITIALISATION must be "
+            "'pretrained' or 'random'."
+        )
+
+    TRAINING_ARGS["name"] = (
+        f"Heads_tails_{MODEL_SIZE}_"
+        f"{SCRATCH_INITIALISATION}"
+    )
+
+    results = model.train(**TRAINING_ARGS)
+
+
+else:
+
+    raise ValueError(
+        "TRAINING_MODE must be "
+        "'resume', 'finetune' or 'scratch'."
+    )
+
+
+# =============================================================================
+# REPORT RESULTS
+# =============================================================================
 
 print("\nTraining finished.")
-print(f"Best model: {results.save_dir / 'weights' / 'best.pt'}")
+
+print(f"Results directory: {results.save_dir}")
+
+print(
+    "Best model:",
+    Path(results.save_dir) / "weights" / "best.pt"
+)
+
+print(
+    "Last model:",
+    Path(results.save_dir) / "weights" / "last.pt"
+)
+
 
 # =============================================================================
 #  Inference
